@@ -1,188 +1,160 @@
+import argparse
 import os
-from itertools import permutations
-from urllib.parse import quote
+import sys
+from dataclasses import replace
+from datetime import date
 
-import googlemaps
-import pyperclip
-
-API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "YOUR_API_KEY")
-gmaps = googlemaps.Client(key=API_KEY)
+from maps_client import MapsClient, MapsError, Stop, directions_links
+from route_search import optimize_route, priority_groups
 
 
-def normalize_priority(value):
-    value = value.strip().lower()
-    return value if value in {"first", "last"} else None
-
-
-def geocode_address(address):
-    result = gmaps.geocode(address)
-    if not result:
-        return None
-    loc = result[0]
-    return {
-        "address": loc["formatted_address"],
-        "lat": loc["geometry"]["location"]["lat"],
-        "lng": loc["geometry"]["location"]["lng"],
-        "name": loc["formatted_address"].split(",")[0],
-    }
-
-
-def suggest_addresses(query):
-    suggestions = gmaps.places_autocomplete(query)
-    return [s["description"] for s in suggestions]
-
-
-def choose_valid_address(prompt):
+def choose_address(client, prompt):
     while True:
-        raw = input(prompt).strip()
-        if raw.lower() == "exit":
+        address = input(prompt).strip()
+        if address.lower() == "exit":
             return None
+        if not address:
+            print("주소를 입력하세요.")
+            continue
 
-        info = geocode_address(raw)
-        if info:
-            print(f"유효한 주소: {info['address']}")
-            return info
+        stop = client.geocode(address)
+        if stop:
+            print(f"확인된 주소: {stop.address} (Google Maps)")
+            return stop
 
-        print(f"주소 '{raw}'를 찾을 수 없습니다.")
-        suggestions = suggest_addresses(raw)
-        if suggestions:
-            print("추천 주소:")
-            for i, item in enumerate(suggestions, 1):
-                print(f"{i}. {item}")
-            sel = input("번호를 선택하거나 'retry'를 입력하세요: ").strip().lower()
-            if sel.isdigit() and 1 <= int(sel) <= len(suggestions):
-                info = geocode_address(suggestions[int(sel) - 1])
-                if info:
-                    print(f"선택한 주소: {info['address']}")
-                    return info
-
-
-def get_start_location():
-    return choose_valid_address("출발지를 입력하세요 (종료하려면 'exit'): ")
+        print(f"'{address}' 주소를 찾을 수 없습니다.")
+        suggestions = client.suggest(address)
+        if not suggestions:
+            continue
+        print("추천 주소 (Google Maps)")
+        for index, suggestion in enumerate(suggestions, 1):
+            print(f"{index}. {suggestion.address}")
+        choice = input("주소 번호를 선택하거나 Enter를 눌러 다시 검색하세요: ").strip()
+        if choice in {str(i) for i in range(1, len(suggestions) + 1)}:
+            stop = client.geocode(place_id=suggestions[int(choice) - 1].place_id)
+            if stop:
+                print(f"선택한 주소: {stop.address} (Google Maps)")
+                return stop
+            print("추천 주소를 확인할 수 없습니다. 주소를 다시 입력하세요.")
 
 
-def get_destinations():
+def read_count():
+    while True:
+        value = input("입력할 목적지 개수를 입력하세요 (0은 종료): ").strip()
+        try:
+            count = int(value)
+        except ValueError:
+            count = -1
+        if count >= 0:
+            return count
+        print("0 이상의 정수를 입력하세요.")
+
+
+def read_priority():
+    while True:
+        priority = input("우선순위 (first, last 또는 Enter): ").strip().lower()
+        if priority in {"first", "last", ""}:
+            return priority or None
+        print("first, last 또는 Enter를 입력하세요.")
+
+
+def read_destinations(client):
     destinations = []
-    count = int(input("입력할 목적지 개수를 입력하세요: ").strip())
-
-    for i in range(count):
-        info = choose_valid_address(f"목적지 {i + 1} 주소를 입력하세요 (종료하려면 'exit'): ")
-        if info is None:
+    for i in range(read_count()):
+        stop = choose_address(client, f"목적지 {i + 1} 주소 (입력 마침: exit): ")
+        if stop is None:
             break
-        priority = normalize_priority(input("우선순위를 입력하세요 ('first', 'last' 또는 Enter): "))
-        info["priority"] = priority
-        destinations.append(info)
-
+        destinations.append(replace(stop, priority=read_priority()))
     return destinations
 
 
-def distance_km(origin, destination, cache):
-    key = (origin["address"], destination["address"])
-    if key in cache:
-        return cache[key]
-
-    directions = gmaps.directions(
-        (origin["lat"], origin["lng"]),
-        (destination["lat"], destination["lng"]),
-        mode="driving",
-    )
-
-    if not directions:
-        cache[key] = float("inf")
-        return cache[key]
-
-    leg = directions[0]["legs"][0]
-    cache[key] = leg["distance"]["value"] / 1000
-    return cache[key]
+def print_route(stops, route):
+    method = "최적해" if route.exact else "근사해"
+    print(f"\n추천 경로 ({method})")
+    for index, stop in enumerate(stops, 1):
+        priority = f" [{stop.priority}]" if stop.priority else ""
+        print(f"{index}. {stop.address}{priority}")
+    print(f"총 이동 거리: {route.meters / 1000:.2f} km")
 
 
-def route_distance(route, cache):
-    total = 0
-    for i in range(len(route) - 1):
-        total += distance_km(route[i], route[i + 1], cache)
-    return total
+def print_links(links):
+    print("\nGoogle Maps 링크")
+    for i, url in enumerate(links, 1):
+        label = f"구간 {i}. " if len(links) > 1 else ""
+        print(f"{label}{url}")
+    try:
+        import pyperclip
+    except ImportError:
+        return
+    try:
+        pyperclip.copy("\n".join(links))
+    except (pyperclip.PyperclipException, OSError):
+        print("클립보드를 사용할 수 없습니다. 출력된 링크를 복사하세요.")
+    else:
+        print("Google Maps 링크를 클립보드에 복사했습니다.")
 
 
-def calculate_route(start, destinations):
-    first_group = [d for d in destinations if d["priority"] == "first"]
-    normal_group = [d for d in destinations if d["priority"] is None]
-    last_group = [d for d in destinations if d["priority"] == "last"]
-
-    first_perms = list(permutations(first_group)) if first_group else [()]
-    normal_perms = list(permutations(normal_group)) if normal_group else [()]
-    last_perms = list(permutations(last_group)) if last_group else [()]
-
-    best_route = None
-    min_distance = float("inf")
-    cache = {}
-
-    for first_perm in first_perms:
-        for normal_perm in normal_perms:
-            for last_perm in last_perms:
-                route = [start] + list(first_perm) + list(normal_perm) + list(last_perm)
-                total = route_distance(route, cache)
-                if total < min_distance:
-                    min_distance = total
-                    best_route = route
-
-    return best_route, min_distance
-
-
-def create_google_maps_link(route):
-    base_url = "https://www.google.com/maps/dir/?api=1"
-    origin = quote(route[0]["address"])
-    destination = quote(route[-1]["address"])
-    url = f"{base_url}&origin={origin}&destination={destination}&travelmode=driving"
-
-    if len(route) > 2:
-        waypoint_text = "|".join(stop["address"] for stop in route[1:-1])
-        url += f"&waypoints={quote(waypoint_text)}"
-
-    return url
-
-
-def copy_to_clipboard(text):
-    pyperclip.copy(text)
-    print("Google Maps 링크가 클립보드에 복사되었습니다.")
-
-
-def print_route(route, total_km):
-    print("
-추천 경로:")
-    for idx, stop in enumerate(route, 1):
-        p = stop.get("priority")
-        p_text = f" [{p}]" if p else ""
-        print(f"{idx}. {stop['name']} - {stop['address']}{p_text}")
-    print(f"총 이동 거리: {total_km:.1f} km")
+def run_demo():
+    stops = [
+        Stop("출발지"), Stop("오전 배송지 A", priority="first"), Stop("일반 배송지 B"),
+        Stop("오전 배송지 C", priority="first"), Stop("마감 배송지 D", priority="last"),
+    ]
+    distances = [
+        [0, 2100, 4700, 1300, 3600],
+        [2800, 0, 950, 1500, 2200],
+        [4100, 1500, 0, 2600, 1800],
+        [1700, 800, 3100, 0, 3900],
+        [4400, 3300, 3200, 2800, 0],
+    ]
+    route = optimize_route(distances, priority_groups([stop.priority for stop in stops[1:]]))
+    print("오프라인 데모 · 예시 거리 데이터")
+    print_route([stops[i] for i in route.order], route)
 
 
 def main():
-    if API_KEY == "YOUR_API_KEY":
-        print("GOOGLE_MAPS_API_KEY 환경변수를 설정하거나 route_optimizer.py의 API 키를 교체하세요.")
-        return
+    parser = argparse.ArgumentParser(description="Google Maps 도로 거리로 배송 경로를 최적화합니다.")
+    parser.add_argument("--demo", action="store_true", help="API 키 없이 예시 배송 경로를 계산합니다.")
+    args = parser.parse_args()
+    if args.demo:
+        run_demo()
+        return 0
 
-    start = get_start_location()
-    if start is None:
-        print("프로그램을 종료합니다.")
-        return
+    api_key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
+    if not api_key or api_key == "YOUR_API_KEY":
+        print("GOOGLE_MAPS_API_KEY 환경변수를 설정하세요. 예시 실행은 --demo를 사용하세요.", file=sys.stderr)
+        return 2
 
-    destinations = get_destinations()
-    if not destinations:
-        print("목적지가 없어 프로그램을 종료합니다.")
-        return
+    client = MapsClient(api_key)
+    try:
+        start = choose_address(client, "출발지 주소 (종료: exit): ")
+        if start is None:
+            return 0
+        destinations = read_destinations(client)
+        if not destinations:
+            print("입력된 목적지가 없습니다.")
+            return 0
 
-    if len(destinations) >= 9:
-        print("목적지 수가 많아지면 완전탐색 방식 특성상 계산 시간이 길어질 수 있습니다.")
+        groups = priority_groups([stop.priority for stop in destinations])
+        stops = [start, *destinations]
+        print("Google Maps 도로 거리를 조회하는 중입니다.")
+        route = optimize_route(client.distance_matrix(stops, groups), groups)
+        if route is None:
+            print("모든 목적지를 방문할 수 있는 경로를 찾지 못했습니다. 도로 연결과 서비스 지역을 확인하세요.",
+                  file=sys.stderr)
+            return 1
 
-    route, total_km = calculate_route(start, destinations)
-    print_route(route, total_km)
-
-    link = create_google_maps_link(route)
-    print("
-Google Maps 링크:")
-    print(link)
-    copy_to_clipboard(link)
+        ordered = [stops[i] for i in route.order]
+        print_route(ordered, route)
+        print(f"Powered by Google, ©{date.today().year} Google")
+        print_links(directions_links(ordered))
+    except MapsError as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\n입력을 종료합니다.")
+        return 0
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

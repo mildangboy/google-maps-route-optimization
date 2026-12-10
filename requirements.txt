@@ -1,2 +1,1 @@
-googlemaps
-pyperclip
+pyperclip>=1.9,<2
